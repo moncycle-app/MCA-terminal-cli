@@ -617,6 +617,9 @@ class Api(object):
                 raise ApiError(401, "not_logged_in",
                                "Not logged in. Run `moncycle_app.py login` first.")
             headers["Authorization"] = "Bearer " + self.token
+            # Some web servers (Apache with CGI/FastCGI) drop the Authorization
+            # header; the API accepts the same token as a cookie, so send both.
+            headers["Cookie"] = "MONCYCLEAPP_TOKEN=" + self.token
         request = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
             response = urllib.request.urlopen(request, timeout=self.timeout)

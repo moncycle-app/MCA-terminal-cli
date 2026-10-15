@@ -161,6 +161,8 @@ files, login and unsent changes.
 
 ## Limits
 
+* The token is sent both as `Authorization: Bearer` and as the `MONCYCLEAPP_TOKEN` cookie, because some
+  Apache setups drop the `Authorization` header (the API accepts either).
 * No sign-up, import/export or token management commands (use the web app for these).
 * Label objects (`/description`) are not managed separately; labels are just text on days and the
   server creates/links them. Renames made elsewhere reach you through the changed days.
