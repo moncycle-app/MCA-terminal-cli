@@ -35,6 +35,8 @@ DEFAULT_SERVER = "https://tableau.moncycle.app/api/v2"
 DEFAULT_DIR = os.path.join(os.path.expanduser("~"), ".moncycle_app")
 DEFAULT_CONFIG = os.path.join(DEFAULT_DIR, "moncycle.ini")
 DEFAULT_DB_NAME = "moncycle.md"
+LOCAL_CONFIG_NAME = "moncycle_app.ini"   # found in the current directory: used instead of the default
+LOCAL_DB_NAME = "moncycle_app.md"
 DB_FORMAT = 1
 ONE_DAY = datetime.timedelta(days=1)
 
@@ -232,6 +234,11 @@ def day_to_wire(day):
 # 3. The Markdown database (the single local data file)
 # =============================================================================
 
+LABEL_TYPES = ("sensation", "observation", "undefined")
+LABEL_FIELDS = collections.OrderedDict([("sensation", "freeMucusSensation"),
+                                        ("observation", "freeMucusObservation"),
+                                        ("undefined", "freeOther")])
+LABEL_COLUMNS = ["Name", "Type", "Id", "Uses", "Pending"]
 TABLE_COLUMNS = ["Date", "Day", "Stamp", "Peak", "Union", "Temp",
                  "Sensations", "Observations", "Comment", "More"]
 
@@ -267,6 +274,8 @@ class Database(object):
         self.meta = {"format": str(DB_FORMAT), "server": "", "account": "", "nickname": "",
                      "method": "cervicalMucus", "temperature_tracking": "yes",
                      "last_sync": ""}
+        # label registry: name -> {id, name, type, pending ("", new, edit, delete)}
+        self.labels = collections.OrderedDict()
 
     # ---- facts -------------------------------------------------------------
     @property
@@ -332,10 +341,12 @@ class Database(object):
             lines = handle.read().splitlines()
         columns = None
         in_header = True
+        in_labels = False
         for line in lines:
             text = line.strip()
             if text.startswith("## "):
                 in_header, columns = False, None
+                in_labels = text[3:].strip().lower().startswith("labels")
                 continue
             if in_header and text.startswith("- ") and ":" in text:
                 key, _, value = text[2:].partition(":")
@@ -346,14 +357,32 @@ class Database(object):
             cells = [c.strip() for c in split_unescaped(text, "|")][1:-1]
             if not cells:
                 continue
-            if cells[0].lower() == "date":
+            if cells[0].lower() in ("date", "name"):
                 columns = {name.lower(): i for i, name in enumerate(cells)}
                 continue
             if all(re.match(r"^:?-+:?$", c) for c in cells):
                 continue
             if columns is None:
                 continue
-            self._read_row(cells, columns)
+            if in_labels:
+                self._read_label(cells, columns)
+            else:
+                self._read_row(cells, columns)
+
+    def _read_label(self, cells, columns):
+        def cell(name):
+            i = columns.get(name)
+            return unesc(cells[i]).strip() if i is not None and i < len(cells) else ""
+
+        name = cell("name")
+        if not name:
+            return
+        kind = cell("type").lower()
+        pending = cell("pending").lower()
+        self.labels[name] = {
+            "id": int(cell("id")) if cell("id").isdigit() else None, "name": name,
+            "type": kind if kind in LABEL_TYPES else "undefined",
+            "pending": pending if pending in ("new", "edit", "delete") else ""}
 
     def _read_row(self, cells, columns):
         def cell(name):
@@ -448,6 +477,137 @@ class Database(object):
         out = [line(TABLE_COLUMNS), "| " + " | ".join("-" * w for w in widths) + " |"]
         return out + [line(r) for r in rows]
 
+    def _label_table(self):
+        uses = self.label_uses()
+        rows = [[esc(e["name"]), e["type"], str(e["id"] or ""), str(uses.get(e["name"], 0)),
+                 e["pending"]] for e in self.labels.values()]
+        heads = LABEL_COLUMNS
+        widths = [max(len(heads[i]), 3, *(len(r[i]) for r in rows)) for i in range(len(heads))]
+
+        def line(cells):
+            return "| " + " | ".join(c.ljust(w) for c, w in zip(cells, widths)) + " |"
+
+        return ([line(heads), "| " + " | ".join("-" * w for w in widths) + " |"]
+                + [line(r) for r in rows])
+
+    # ---- labels (the free-text sensations / observations) --------------------
+    def label_uses(self):
+        """name -> number of days that carry it."""
+        used = collections.Counter()
+        for day in self.days.values():
+            for field in LABEL_FIELDS.values():
+                used.update(set(day[field]))
+        return used
+
+    def all_labels(self):
+        """Every label to show: the registry plus names only used by days, most used first.
+        Each item: {name, type, id, uses, pending}."""
+        uses = self.label_uses()
+        kinds = {}
+        for day in self.days.values():
+            for kind, field in LABEL_FIELDS.items():
+                for name in day[field]:
+                    kinds.setdefault(name, collections.Counter())[kind] += 1
+        out = []
+        for name in set(uses) | set(self.labels):
+            entry = self.labels.get(name)
+            if entry is not None and entry["pending"] == "delete":
+                continue
+            if entry is not None:
+                kind, ident, pending = entry["type"], entry["id"], entry["pending"]
+            else:
+                kind, ident, pending = kinds[name].most_common(1)[0][0], None, ""
+            out.append({"name": name, "type": kind, "id": ident, "uses": uses.get(name, 0),
+                        "pending": pending})
+        out.sort(key=lambda item: (-item["uses"], item["name"].lower()))
+        return out
+
+    def find_label(self, name):
+        for item in self.all_labels():
+            if item["name"] == name:
+                return item
+        found = [i for i in self.all_labels() if i["name"].lower() == name.lower()]
+        if len(found) == 1:
+            return found[0]
+        raise CliError("No label named %r (names are case-sensitive; see `labels`)." % name)
+
+    def _touch_days(self, names, change, mark):
+        """Apply change(list_by_kind) to the days carrying one of `names`."""
+        for day in self.days.values():
+            if not any(n in day[f] for f in LABEL_FIELDS.values() for n in names):
+                continue
+            change(day)
+            if mark:
+                day["pending"] = True
+                day["lastWriteClientUtc"] = now_utc_iso()
+
+    def label_add(self, name, kind):
+        name = check_label_name(name)
+        if name in [i["name"] for i in self.all_labels()]:
+            raise CliError("The label %r already exists." % name)
+        old = self.labels.get(name)         # waiting to be deleted: reuse it
+        if old is not None:
+            old.update(type=kind, pending="edit")
+        else:
+            self.labels[name] = {"id": None, "name": name, "type": kind, "pending": "new"}
+
+    def label_change(self, name, new_name=None, new_kind=None):
+        """Rename and/or retype a label in the registry and on every day that carries it."""
+        item = self.find_label(name)
+        name = item["name"]
+        new_name = check_label_name(new_name) if new_name is not None else name
+        new_kind = new_kind or item["type"]
+        if new_name == name and new_kind == item["type"]:
+            return item
+        if new_name != name and new_name in [i["name"] for i in self.all_labels()]:
+            raise CliError("The label %r already exists." % new_name)
+        target = LABEL_FIELDS[new_kind]
+
+        def change(day):
+            for kind, field in LABEL_FIELDS.items():
+                items = day[field]
+                if name not in items:
+                    continue
+                if field == target:
+                    day[field] = [new_name if x == name else x for x in items]
+                else:
+                    day[field] = [x for x in items if x != name]
+                    if new_name not in day[target]:
+                        day[target] = day[target] + [new_name]
+            for field in LABEL_FIELDS.values():     # never twice in one list
+                seen = []
+                for x in day[field]:
+                    if x not in seen:
+                        seen.append(x)
+                day[field] = seen
+
+        entry = self.labels.get(name)
+        self._touch_days([name], change, entry is None or entry["id"] is None)
+        if entry is None:
+            return {"name": new_name, "type": new_kind}
+        del self.labels[name]
+        entry.update(name=new_name, type=new_kind)
+        if not entry["pending"]:
+            entry["pending"] = "edit"
+        self.labels[new_name] = entry
+        return entry
+
+    def label_remove(self, name):
+        """Delete a label and take it off every day that carries it."""
+        name = self.find_label(name)["name"]
+
+        def change(day):
+            for field in LABEL_FIELDS.values():
+                day[field] = [x for x in day[field] if x != name]
+
+        entry = self.labels.get(name)
+        self._touch_days([name], change, entry is None or entry["id"] is None)
+        if entry is not None:
+            if entry["id"] is None:
+                del self.labels[name]
+            else:
+                entry["pending"] = "delete"
+
     def save(self):
         rows = self.row_dates()
         firsts = [d for d in self.first_days()]
@@ -469,6 +629,8 @@ class Database(object):
             groups.append((title, start, dates))
         for title, start, dates in groups:
             lines += ["", "## " + title, ""] + self._table(dates, start)
+        if self.labels:
+            lines += ["", "## Labels", ""] + self._label_table()
         folder = os.path.dirname(os.path.abspath(self.path))
         os.makedirs(folder, exist_ok=True)
         tmp = self.path + ".tmp"
@@ -569,10 +731,19 @@ class Settings(object):
 
     @property
     def db_path(self):
-        explicit = self.get("db")
+        explicit = getattr(self.args, "db", None)
         if explicit:
             return os.path.expanduser(explicit)
-        return os.path.join(os.path.dirname(os.path.abspath(self.config.path)), DEFAULT_DB_NAME)
+        local = os.path.join(os.getcwd(), LOCAL_DB_NAME)
+        if os.path.isfile(local):
+            return local                        # a chart database in the current directory wins
+        configured = self.config.values["db"]
+        if configured:
+            return os.path.expanduser(configured)
+        folder = os.path.dirname(os.path.abspath(self.config.path))
+        if os.path.basename(self.config.path) == LOCAL_CONFIG_NAME:
+            return os.path.join(folder, LOCAL_DB_NAME)
+        return os.path.join(folder, DEFAULT_DB_NAME)
 
     @property
     def timeout(self):
@@ -651,10 +822,62 @@ def apply_account(db, account):
     db.meta["nickname"] = account.get("nickname") or ""
 
 
+def push_labels(db, api, report, out):
+    """Send the label changes made locally (create, rename/retype, delete)."""
+    for name, entry in list(db.labels.items()):
+        if not entry["pending"]:
+            continue
+        try:
+            if entry["pending"] == "delete":
+                try:
+                    api.call("DELETE", "/description/%d" % entry["id"])
+                except ApiError as err:
+                    if err.code != "not_found":
+                        raise
+                del db.labels[name]
+            elif entry["pending"] == "new" or entry["id"] is None:
+                answer = api.call("POST", "/description", body={
+                    "name": name, "type": entry["type"], "lastWriteClientUtc": now_utc_iso()})
+                entry.update(id=answer["data"]["id"], pending="")
+            else:
+                api.call("POST", "/description/%d" % entry["id"], body={
+                    "name": name, "type": entry["type"], "lastWriteClientUtc": now_utc_iso()})
+                entry["pending"] = ""
+            report["labels sent"] += 1
+        except ApiError as err:
+            if err.status in (400, 404, 409):
+                report["failed"] += 1
+                out("  label %r: refused by the server: %s" % (name, err.message))
+                entry["pending"] = ""      # the next sync brings the server's version back
+            else:
+                db.save()
+                raise
+        db.save()
+
+
+def merge_labels(db, remote):
+    """The server lists every label: replace ours, except changes not sent yet."""
+    waiting = [e for e in db.labels.values() if e["pending"]]
+    by_id = {e["id"]: e for e in waiting if e["id"] is not None}
+    created = {e["name"]: e for e in waiting if e["id"] is None}
+    merged = collections.OrderedDict()
+    for item in remote:
+        entry = by_id.pop(item["id"], None)
+        created.pop(item["name"], None)    # the server knows it now (made with a day)
+        if entry is None:
+            entry = {"id": item["id"], "name": item["name"], "pending": "",
+                     "type": item.get("type") or "undefined"}
+        merged[entry["name"]] = entry
+    for name, entry in created.items():    # not sent yet
+        merged[name] = entry
+    db.labels = merged
+
+
 def sync_database(db, api, push=True, pull=True, full=False, out=print):
     """Your changes first, then what changed on the server (API guide, section 8)."""
-    report = collections.OrderedDict([("sent", 0), ("cleared", 0), ("conflicts", 0),
-                                      ("failed", 0), ("received", 0), ("removed", 0)])
+    report = collections.OrderedDict([("sent", 0), ("cleared", 0), ("labels sent", 0),
+                                      ("conflicts", 0), ("failed", 0), ("received", 0),
+                                      ("removed", 0)])
     account = api.call("GET", "/account")["data"]
     owner = str(account.get("userId"))
     if db.meta.get("account") and db.meta["account"] != owner and db.content_dates():
@@ -665,6 +888,7 @@ def sync_database(db, api, push=True, pull=True, full=False, out=print):
     apply_account(db, account)
 
     if push:
+        push_labels(db, api, report, out)
         for iso in db.pending_dates():
             day = db.days[iso]
             try:
@@ -717,6 +941,8 @@ def sync_database(db, api, push=True, pull=True, full=False, out=print):
             for iso in [d for d, day in db.days.items() if d not in seen and not day["pending"]]:
                 del db.days[iso]
                 report["removed"] += 1
+        if "descriptions" in data:
+            merge_labels(db, data["descriptions"])
         db.meta["last_sync"] = data["syncTimestamp"]
     db.save()
     return report
@@ -1129,6 +1355,28 @@ def parse_labels(text):
     return items
 
 
+def check_label_name(text):
+    name = " ".join(str(text).split())
+    if not name:
+        raise CliError("A label needs a name.")
+    if len(name) > 256:
+        raise CliError("A label name is limited to 256 characters.")
+    return name
+
+
+def parse_label_type(text):
+    """sensation / observation / unclassified, or just s / o / u."""
+    word = text.strip().lower()
+    for kind in LABEL_TYPES:
+        if word and (kind.startswith(word) or (kind == "undefined" and "unclassified".startswith(word))):
+            return kind
+    raise ValueError("type must be sensation, observation or unclassified")
+
+
+def label_type_name(kind):
+    return "unclassified" if kind == "undefined" else kind
+
+
 def parse_temperature(text):
     try:
         value = round(float(text.strip().replace(",", ".")), 2)
@@ -1326,6 +1574,7 @@ HELP_TEXT = """\
              p peak   u union   f first day of a cycle   b baby   o not observed
              n pregnancy   m temperature   c comment   s sensations   v observations
              x clear the day
+ Labels      L: manage labels (add, rename, change type, delete)
  Server      S: synchronise now
  Other       ?: this help      q: quit
 
@@ -1384,7 +1633,7 @@ def run_ui(db, settings, screen):
             status += "  cycle day %d" % number
         status += "  " + day_summary(day, db.method) + (" *" if day["pending"] else "")
         keys = ("up/down day  left/right cycle  e edit  1-4 stamp  p peak  u union  f day 1  "
-                "m temp  c comment  S sync  ? help  q quit")
+                "m temp  c comment  L labels  S sync  ? help  q quit")
         room = max(screen.height - len(header) - len(footer) - 4, 5)
         index = [d for d, _ in rows].index(cursor)
         first = min(max(index - room // 2, 0), max(len(rows) - room, 0))
@@ -1464,6 +1713,8 @@ def run_ui(db, settings, screen):
             if not is_empty(day) and quick_prompt("Clear this day? yes/no", parse_bool, False, yes_no)[1]:
                 commit_day(db, iso, new_day(iso))
                 message[0] = "Day cleared."
+        elif key == "L":
+            run_labels(db, settings, screen)
         elif key == "S":
             message[0] = "Syncing..."
             ui_sync(db, settings, message)
@@ -1472,16 +1723,117 @@ def run_ui(db, settings, screen):
         print(message[0])
 
 
+LABEL_HELP = ("up/down move  a add  r rename  s sensation  o observation  u unclassified  "
+              "d delete  S sync  q back")
+
+
+def label_rows(db, screen):
+    """Printable lines for the label list (header first), one per db.all_labels() item."""
+    st = screen.style
+    items = db.all_labels()
+    width = max([len(i["name"]) for i in items] + [10])
+    width = min(width, max(screen.width - 40, 12))
+    lines = [st("  %-*s  %-13s %5s" % (width, "LABEL", "TYPE", "DAYS"), "bold")]
+    for item in items:
+        mark = {"new": " (new)", "edit": " (changed)"}.get(item["pending"], "")
+        text = "%-*s  %-13s %5d%s" % (width, fit(item["name"], width, "left", screen.sym["ellipsis"]),
+                                      label_type_name(item["type"]), item["uses"], mark)
+        lines.append((item, text))
+    return items, lines
+
+
+def run_labels(db, settings, screen):
+    """Full screen label manager: add, rename, retype, delete."""
+    if not screen.interactive:
+        raise CliError("The label manager needs a terminal. Use `labels list|add|rename|type|remove`.")
+    st = screen.style
+    index, message = 0, [""]
+    while True:
+        items, lines = label_rows(db, screen)
+        index = min(max(index, 0), max(len(items) - 1, 0))
+        screen.clear()
+        print(st("  Labels", "bold") + st("   sensations are what you feel, observations what you see", "gray"))
+        print(lines[0])
+        room = max(screen.height - 6, 5)
+        first = min(max(index - room // 2, 0), max(len(items) - room, 0))
+        for i in range(first, min(first + room, len(items))):
+            line = lines[i + 1][1]
+            print(st(screen.sym["cursor"] + " " + line, "cursor") if i == index else "  " + line)
+        if not items:
+            print("  (no label yet: press a to add one)")
+        print()
+        print("  " + st((message[0] or LABEL_HELP)[:screen.width - 4], "gray"))
+        message[0] = ""
+        key = read_key()
+        current = items[index] if items else None
+        try:
+            if key in ("q", "quit", "esc"):
+                return
+            elif key in ("up", "k"):
+                index -= 1
+            elif key in ("down", "j"):
+                index += 1
+            elif key == "pgup":
+                index -= room
+            elif key == "pgdn":
+                index += room
+            elif key == "home":
+                index = 0
+            elif key == "end":
+                index = len(items) - 1
+            elif key == "a":
+                name = input("New label: ").strip()
+                if name:
+                    kind = parse_label_type(input("Type: sensation, observation, unclassified [s/o/u, Enter = s]: ")
+                                            or "s")
+                    db.label_add(name, kind)
+                    db.save()
+                    index = [i["name"] for i in db.all_labels()].index(check_label_name(name))
+                    message[0] = "Added."
+            elif key in ("r", "enter") and current:
+                name = input("Rename %r to (Enter cancels): " % current["name"]).strip()
+                if name:
+                    db.label_change(current["name"], new_name=name)
+                    db.save()
+                    message[0] = "Renamed on every day that had it."
+            elif key in ("s", "o", "u") and current:
+                kind = {"s": "sensation", "o": "observation", "u": "undefined"}[key]
+                if kind != current["type"]:
+                    db.label_change(current["name"], new_kind=kind)
+                    db.save()
+                    message[0] = "Now a %s." % label_type_name(kind)
+            elif key in ("d", "x", "delete") and current:
+                if input("Delete %r%s? (y/N) " % (current["name"], " and take it off %d day(s)" % current["uses"]
+                                                  if current["uses"] else "")).strip().lower() in ("y", "yes"):
+                    db.label_remove(current["name"])
+                    db.save()
+                    message[0] = "Deleted."
+            elif key == "S":
+                ui_sync(db, settings, message)
+        except CliError as err:
+            message[0] = str(err)
+        except ValueError as err:
+            message[0] = str(err)
+        except (KeyboardInterrupt, EOFError):
+            pass
+
+
 # =============================================================================
 # 10. Commands
 # =============================================================================
+
+def find_config():
+    """moncycle_app.ini in the current directory, else the one in ~/.moncycle_app."""
+    local = os.path.join(os.getcwd(), LOCAL_CONFIG_NAME)
+    return local if os.path.isfile(local) else DEFAULT_CONFIG
+
 
 class App(object):
     """Everything a command needs."""
 
     def __init__(self, args):
         self.args = args
-        self.config = Config(os.path.expanduser(getattr(args, "config", None) or DEFAULT_CONFIG))
+        self.config = Config(os.path.expanduser(getattr(args, "config", None) or find_config()))
         self.settings = Settings(args, self.config)
         self.screen = Screen(self.settings)
         self.db = Database(self.settings.db_path)
@@ -1712,7 +2064,8 @@ def cmd_status(app):
     print("Method        : %s, temperature tracking %s" % (db.method, yes_no(db.temperature_tracking)))
     print("Days recorded : %d%s" % (len(content), " (%s to %s)" % (content[0], content[-1]) if content else ""))
     print("Cycles        : %d" % len(db.first_days()))
-    print("Not sent yet  : %d" % len(db.pending_dates()))
+    print("Not sent yet  : %d day(s), %d label change(s)" % (
+        len(db.pending_dates()), len([e for e in db.labels.values() if e["pending"]])))
     print("Last sync     : %s" % (db.meta.get("last_sync") or "never"))
 
 
@@ -1778,6 +2131,61 @@ def cmd_config(app):
             print("%-11s = %-34s ; %s" % (key, value, desc))
 
 
+def cmd_labels(app):
+    args, db = app.args, app.db
+    action = args.action
+    if action is None:
+        action = "manage" if app.screen.interactive else "list"
+    if action == "manage":
+        run_labels(db, app.settings, app.screen)
+        app.maybe_auto_sync()
+        return
+    if action == "list":
+        st = app.screen.style
+        items = db.all_labels()
+        if args.type:
+            items = [i for i in items if i["type"] == args.type]
+        if not items:
+            print("No labels yet. `labels add NAME` creates one; labels also appear when you use them in `edit`.")
+        for item in items:
+            mark = {"new": "  not sent", "edit": "  changed, not sent"}.get(item["pending"], "")
+            print("%-30s %-13s %4d day(s)%s" % (item["name"], label_type_name(item["type"]),
+                                                 item["uses"], st(mark, "yellow") if mark else ""))
+        return
+    if action == "add":
+        names = [check_label_name(n) for n in args.names]
+        if not names:
+            raise CliError("Give the label name(s): labels add dry sticky --type sensation")
+        for name in names:
+            db.label_add(name, args.type or "sensation")
+        print("added: " + ", ".join(names))
+    elif action == "rename":
+        if len(args.names) != 2:
+            raise CliError("Usage: labels rename OLD NEW")
+        db.label_change(args.names[0], new_name=args.names[1])
+        print("renamed %r to %r (on every day that had it)" % (args.names[0], args.names[1].strip()))
+    elif action == "type":
+        if len(args.names) != 1 or not args.type:
+            raise CliError("Usage: labels type NAME --type sensation|observation|unclassified")
+        db.label_change(args.names[0], new_kind=args.type)
+        print("%r is now a %s" % (args.names[0], label_type_name(args.type)))
+    elif action == "remove":
+        if not args.names:
+            raise CliError("Usage: labels remove NAME [NAME...]")
+        for name in args.names:
+            item = db.find_label(name)
+            if not args.yes and app.screen.interactive:
+                answer = input("Delete %r%s? (y/N) " % (item["name"], " and take it off %d day(s)" % item["uses"]
+                                                       if item["uses"] else ""))
+                if answer.strip().lower() not in ("y", "yes"):
+                    print("kept " + item["name"])
+                    continue
+            db.label_remove(item["name"])
+            print("deleted " + item["name"])
+    db.save()
+    app.maybe_auto_sync()
+
+
 def cmd_ui(app):
     run_ui(app.db, app.settings, app.screen)
 
@@ -1801,6 +2209,8 @@ Start here:
 Files (default folder %(dir)s):
   moncycle.ini   settings, login token (never the password or TOTP secret)
   moncycle.md    the chart database: one table per cycle, readable and editable
+A moncycle_app.ini and/or moncycle_app.md in the current directory are used
+instead of these (handy for one chart per folder).
 
 Settings come from the command line first, then from the ini file, then defaults.
 Dates can be written 2026-03-10, today, yesterday, -3 (3 days ago), +1, 10/03.
@@ -1821,8 +2231,8 @@ def common_options():
     """Options accepted before or after the command name."""
     parser = argparse.ArgumentParser(add_help=False, argument_default=argparse.SUPPRESS)
     group = parser.add_argument_group("global options (also valid after the command)")
-    group.add_argument("--config", metavar="FILE", help="ini settings file (default: %s)" % DEFAULT_CONFIG)
-    group.add_argument("--db", metavar="FILE", help="chart database .md file (ini: db)")
+    group.add_argument("--config", metavar="FILE", help="ini settings file (default: ./%s if present, else %s)" % (LOCAL_CONFIG_NAME, DEFAULT_CONFIG))
+    group.add_argument("--db", metavar="FILE", help="chart database .md file (default: ./%s if present; ini: db)" % LOCAL_DB_NAME)
     group.add_argument("--server", metavar="URL", help="API address (ini: server; default %s)" % DEFAULT_SERVER)
     group.add_argument("--token", metavar="TOKEN", help="login token, overrides the ini file")
     group.add_argument("--timeout", metavar="SEC", help="network timeout in seconds (ini: timeout)")
@@ -1916,6 +2326,25 @@ def build_parser():
     g.add_argument("--number-code", metavar="CODE", help="X1 X2 X3 AD")
     g.add_argument("--pain", metavar="CODE", help="AP RAP LAP")
     g.add_argument("--arrow", metavar="DIR", help="up, down or right")
+
+    p = add("labels", "manage the sensation / observation labels", cmd_labels,
+            "Labels are the free-text words of the cervical mucus method (dry, sticky,\n"
+            "stretchy...). Rename, change the type of, or delete one and every day that\n"
+            "carries it follows. Labels used in `edit` appear here automatically.\n"
+            "With no action, a terminal opens the label manager (also: L in `ui`).\n"
+            "Changes are sent by the next `sync`.",
+            "examples:\n"
+            "  moncycle_app.py labels\n"
+            "  moncycle_app.py labels add \"clear and stretchy\" --type observation\n"
+            "  moncycle_app.py labels rename sticky tacky\n"
+            "  moncycle_app.py labels type tacky --type sensation\n"
+            "  moncycle_app.py labels remove tacky --yes\n")
+    p.add_argument("action", nargs="?", choices=["manage", "list", "add", "rename", "type", "remove"],
+                   help="default: manage (in a terminal) or list")
+    p.add_argument("names", nargs="*", metavar="NAME", help="label name(s); rename takes OLD NEW")
+    p.add_argument("-t", "--type", type=lambda t: parse_label_type(t) if t else None,
+                   metavar="TYPE", help="sensation, observation or unclassified (filters `list`)")
+    p.add_argument("-y", "--yes", action="store_true", help="do not ask before deleting")
 
     p = add("clear", "empty one day", cmd_clear)
     p.add_argument("date")

@@ -9,6 +9,9 @@ truth: do **not** use the online docs, they are inaccurate while the app is in h
 ## Hard constraints from the owner
 * One program file `moncycle_app.py`, readable code, widely compatible Python 3 (no walrus, no
   `dataclasses`, no `fromisoformat`, no 3.9+ argparse features).
+* Files: `moncycle_app.ini`/`.md` in the cwd override `~/.moncycle_app/` (`find_config`, `Settings.db_path`).
+  `moncycle_app.example.ini` is the template (never name a real ini in the repo root: it would be picked up).
+* Labels: `Database.labels` registry + `label_*` methods rewrite days; `push_labels`/`merge_labels` sync them.
 * Persistent state = exactly two files: the Markdown DB (all days, grouped by cycle, human
   readable) and the ini settings (token allowed; **never** the password or TOTP secret).
   Sync cursor and account facts therefore live in the DB header, not in extra files.

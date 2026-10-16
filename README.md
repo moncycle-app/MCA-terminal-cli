@@ -56,6 +56,7 @@ day itself.
 | PgUp / PgDn | one week | `p` `u` `f` `b` `o` `n` | toggle peak, union, first day, baby, not observed, pregnancy |
 | `t` / `g` | today / go to a date | `m` `c` `s` `v` | temperature, comment, sensations, observations |
 | `S` | sync now | `x` | clear the day |
+| `L` | manage labels | | |
 | `?` | help | `q` | quit |
 
 Every change is written to the database file immediately. Without raw key support (piped
@@ -77,11 +78,44 @@ moncycle_app.py show 2026-03-10
 Dates: `2026-03-10`, `today`, `yesterday`, `tomorrow`, `-3`, `+1`, `10/03`, `10/03/2026`.
 FertilityCare accounts use `--bleeding --mucus-code --observation-code --number-code --pain --arrow`.
 
+## Labels (sensations and observations)
+
+With the cervical mucus method, the words you write (`dry`, `sticky`, `clear and stretchy`...) are
+**labels**, shared by all days. You can manage them in one place; every day that carries a label
+follows.
+
+```bash
+moncycle_app.py labels                                  # full screen manager (list in a script)
+moncycle_app.py labels list --type observation
+moncycle_app.py labels add "clear and stretchy" --type observation
+moncycle_app.py labels rename sticky tacky              # renamed on every day
+moncycle_app.py labels type tacky --type sensation      # sensation | observation | unclassified
+moncycle_app.py labels remove tacky --yes               # taken off every day
+```
+
+In the manager (`labels`, or `L` in `ui`): `↑` `↓` move, `a` add, `r` / Enter rename,
+`s` `o` `u` make it a sensation / observation / unclassified, `d` delete, `S` sync, `q` back.
+
+Names are unique and case-sensitive (`Dry` and `dry` are two labels). Labels you only used in
+`edit` show up in the list automatically. Changes are local until `sync`, which sends them before
+the days (create, rename/retype, delete) and then takes the server's label list. They are stored
+in a `## Labels` table at the end of the database (see below).
+
 ## Files
 
-By default both live in `~/.moncycle_app/`. Pass `--config FILE` to use another settings file, and
-`--db FILE` (or `db =` in the ini file) for another chart database; the default database is
-`moncycle.md` next to the ini file. Settings are resolved as **command line > ini file > default**.
+Both are looked up in this order:
+
+1. `--config FILE` / `--db FILE` on the command line;
+2. **`moncycle_app.ini` and `moncycle_app.md` in the current directory**, when they exist. This gives
+   one chart per folder; a `moncycle_app.ini` without a `.md` uses `moncycle_app.md` next to it;
+3. otherwise `~/.moncycle_app/moncycle.ini` and `~/.moncycle_app/moncycle.md`.
+
+`db =` in the ini file picks another database (a `moncycle_app.md` in the current directory still
+wins). Settings are resolved as **command line > ini file > default**.
+
+`moncycle_app.example.ini` in this repository is a commented template: copy it to
+`moncycle_app.ini` for a quick set-up. (`moncycle_app.ini` and `.md` are git-ignored: they hold your
+token and your data.)
 
 ### `moncycle.ini` (settings)
 
@@ -137,6 +171,8 @@ Only days with content are stored. You can read it anywhere and edit it by hand.
 * `pending` = not sent to the server yet. To send a day you edited by hand, add `pending` to its row.
 * `Day` and the cycle headings are computed; the program rewrites them on every save.
 * Use `\|`, `\,`, `\;` and `\\` for those characters inside a cell (the program does it for you).
+* A final `## Labels` table lists the labels (`Name`, `Type`, server `Id`, `Uses`, `Pending` =
+  `new`, `edit` or `delete` until sent). Edit it with `labels`, not by hand.
 * The file is rewritten through `moncycle.md.tmp` and renamed, so a crash cannot truncate it.
 
 ## Synchronisation
@@ -161,9 +197,7 @@ files, login and unsent changes.
 
 ## Limits
 
-* The token is sent both as `Authorization: Bearer` and as the `MONCYCLEAPP_TOKEN` cookie, because some
-  Apache setups drop the `Authorization` header (the API accepts either).
 * No sign-up, import/export or token management commands (use the web app for these).
-* Label objects (`/description`) are not managed separately; labels are just text on days and the
-  server creates/links them. Renames made elsewhere reach you through the changed days.
+* Renames, type changes and deletions of labels made elsewhere reach you through the changed days
+  and the label list of each sync.
 * The API cannot store a *white stamp without baby*; it reads back as no stamp.
