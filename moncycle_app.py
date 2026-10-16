@@ -9,6 +9,14 @@ database") and ONE ini file (the settings).  The program works fully offline;
 Run `moncycle_app.py --help` (or `<command> --help`) for the documentation, and
 read README.md for the file formats.  Only the Python 3.6+ standard library is
 used.
+
+Copyright (C) 2026 Tech 4 Fertility
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version.  It is distributed WITHOUT ANY WARRANTY; see the GNU General Public
+License for details: <https://www.gnu.org/licenses/>.
 """
 
 import argparse

@@ -12,6 +12,10 @@ moncycle.app API when you want to.
 moncycle_app.py            # opens the full screen chart (same as `moncycle_app.py ui`)
 ```
 
+![screenshot](./screenshot.png)
+
+It's a suuccesful PoC : Claude Code was able to create this only based on the Open API specification and on a PDF export. Use it at your own risk !
+
 ## Quick start
 
 ```bash
@@ -201,3 +205,7 @@ files, login and unsent changes.
 * Renames, type changes and deletions of labels made elsewhere reach you through the changed days
   and the label list of each sync.
 * The API cannot store a *white stamp without baby*; it reads back as no stamp.
+
+## License
+
+GPL-3.0-or-later. See [LICENSE](LICENSE).
