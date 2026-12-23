@@ -2,3 +2,5 @@
 test
 moncycle_app.ini
 moncycle_app.md
+# safety copies of the database (health data)
+moncycle_app.md.*
